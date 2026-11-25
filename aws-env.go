@@ -1,22 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/ssm"
 	"log"
 	"os"
 	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 )
 
 const (
-	formatExports = "exports"
-	formatDotenv  = "dotenv"
+	formatExports        = "exports"
+	formatDotenv         = "dotenv"
 	formatInputParameter = "parameter"
-	formatInputJson = "json"
+	formatInputJson      = "json"
 )
 
 func main() {
@@ -30,37 +32,35 @@ func main() {
 	formatInput := flag.String("formatInput", formatInputParameter, "input format")
 	flag.Parse()
 
-	if *format == formatExports || *format == formatDotenv {
-	} else {
+	switch *format {
+	case formatExports, formatDotenv:
+	default:
 		log.Fatal("Unsupported format option. Must be 'exports' or 'dotenv'")
 	}
 
-	sess := CreateSession()
-	client := CreateClient(sess)
-
+	client := CreateClient()
 	ExportVariables(client, os.Getenv("AWS_ENV_PATH"), *recursivePtr, *format, *formatInput, "")
 }
 
-func ExportVariables(client *ssm.SSM, path string, recursive bool, format string, inputFormat string, nextToken string) {
+func ExportVariables(client *ssm.Client, path string, recursive bool, format string, inputFormat string, nextToken string) {
 	input := &ssm.GetParametersByPathInput{
-		Path:           &path,
+		Path:           aws.String(path),
 		WithDecryption: aws.Bool(true),
 		Recursive:      aws.Bool(recursive),
 	}
 
 	if nextToken != "" {
-		input.SetNextToken(nextToken)
+		input.NextToken = aws.String(nextToken)
 	}
 
-	output, err := client.GetParametersByPath(input)
-
+	output, err := client.GetParametersByPath(context.Background(), input)
 	if err != nil {
 		log.Panic(err)
 	}
 
 	for _, element := range output.Parameters {
-		name := *element.Name
-		value := *element.Value
+		name := aws.ToString(element.Name)
+		value := aws.ToString(element.Value)
 		switch inputFormat {
 		case formatInputJson:
 			OutputParameterByJsonInputType(format, name, value)
@@ -70,7 +70,7 @@ func ExportVariables(client *ssm.SSM, path string, recursive bool, format string
 	}
 
 	if output.NextToken != nil {
-		ExportVariables(client, path, recursive, format, inputFormat, *output.NextToken)
+		ExportVariables(client, path, recursive, format, inputFormat, aws.ToString(output.NextToken))
 	}
 }
 
@@ -109,11 +109,10 @@ func FormatExport(env string, value interface{}) (int, error) {
 	return fmt.Printf("export %s=$'%s'\n", env, value)
 }
 
-func CreateSession() *session.Session {
-	return session.Must(session.NewSession())
+func CreateClient() *ssm.Client {
+	cfg, err := config.LoadDefaultConfig(context.Background())
+	if err != nil {
+		log.Panic(err)
+	}
+	return ssm.NewFromConfig(cfg)
 }
-
-func CreateClient(sess *session.Session) *ssm.SSM {
-	return ssm.New(sess)
-}
-
