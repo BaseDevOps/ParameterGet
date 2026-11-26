@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -22,15 +25,19 @@ const (
 )
 
 func main() {
-	if os.Getenv("AWS_ENV_PATH") == "" {
-		log.Println("aws-env running locally, without AWS_ENV_PATH")
-		return
-	}
-
 	recursivePtr := flag.Bool("recursive", false, "recursively process parameters on path")
 	format := flag.String("format", formatExports, "output format")
 	formatInput := flag.String("formatInput", formatInputParameter, "input format")
 	flag.Parse()
+	command := flag.Args()
+
+	if os.Getenv("AWS_ENV_PATH") == "" {
+		log.Println("aws-env running locally, without AWS_ENV_PATH")
+		if len(command) == 0 {
+			return
+		}
+		execCommand(command)
+	}
 
 	switch *format {
 	case formatExports, formatDotenv:
@@ -39,7 +46,85 @@ func main() {
 	}
 
 	client := CreateClient()
+	if len(command) > 0 {
+		for key, value := range LoadVariables(client, os.Getenv("AWS_ENV_PATH"), *recursivePtr, *formatInput, "") {
+			os.Setenv(key, value)
+		}
+		execCommand(command)
+	}
+
 	ExportVariables(client, os.Getenv("AWS_ENV_PATH"), *recursivePtr, *format, *formatInput, "")
+}
+
+func LoadVariables(client *ssm.Client, path string, recursive bool, inputFormat string, nextToken string) map[string]string {
+	env := map[string]string{}
+	loadVariables(client, path, recursive, inputFormat, nextToken, env)
+	return env
+}
+
+func loadVariables(client *ssm.Client, path string, recursive bool, inputFormat string, nextToken string, env map[string]string) {
+	input := &ssm.GetParametersByPathInput{
+		Path:           aws.String(path),
+		WithDecryption: aws.Bool(true),
+		Recursive:      aws.Bool(recursive),
+	}
+	if nextToken != "" {
+		input.NextToken = aws.String(nextToken)
+	}
+
+	output, err := client.GetParametersByPath(context.Background(), input)
+	if err != nil {
+		log.Panic(err)
+	}
+
+	for _, element := range output.Parameters {
+		name := aws.ToString(element.Name)
+		value := aws.ToString(element.Value)
+		switch inputFormat {
+		case formatInputJson:
+			var jsonMap map[string]interface{}
+			if err := json.Unmarshal([]byte(value), &jsonMap); err != nil {
+				continue
+			}
+			for key, item := range jsonMap {
+				env[key] = fmt.Sprint(item)
+			}
+		case formatInputParameter:
+			key := strings.Replace(strings.Trim(name[len(path):], "/"), "/", "_", -1)
+			env[key] = value
+		}
+	}
+
+	if output.NextToken != nil {
+		loadVariables(client, path, recursive, inputFormat, aws.ToString(output.NextToken), env)
+	}
+}
+
+func execCommand(argv []string) {
+	argv = withJavaOpts(argv)
+	path, err := exec.LookPath(argv[0])
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := syscall.Exec(path, argv, os.Environ()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func withJavaOpts(argv []string) []string {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "java" {
+		return argv
+	}
+	opts := strings.TrimSpace(os.Getenv("JAVA_OPTS"))
+	if opts == "" {
+		return argv
+	}
+	fields := strings.Fields(opts)
+	out := make([]string, 0, 1+len(fields)+len(argv)-1)
+	out = append(out, argv[0])
+	out = append(out, fields...)
+	out = append(out, argv[1:]...)
+	return out
 }
 
 func ExportVariables(client *ssm.Client, path string, recursive bool, format string, inputFormat string, nextToken string) {
